@@ -1,5 +1,6 @@
 """Config flow + entity behaviour, with Bluetooth and the BLE link mocked."""
-from unittest.mock import AsyncMock, patch
+from contextlib import ExitStack
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from bleak.backends.device import BLEDevice
 from homeassistant import config_entries
@@ -65,11 +66,15 @@ async def test_bluetooth_discovery_flow(hass: HomeAssistant) -> None:
     assert result["result"].unique_id == ADDR
 
 
-def _patches(send):
+def _patches(send, track_unavailable=None):
     return (
         patch("custom_components.leddmx.bluetooth.async_ble_device_from_address", return_value=BLE),
         patch("custom_components.leddmx.bluetooth.async_register_callback", return_value=lambda: None),
         patch("custom_components.leddmx.bluetooth.async_last_service_info", return_value=_info()),
+        patch(
+            "custom_components.leddmx.bluetooth.async_track_unavailable",
+            track_unavailable or MagicMock(return_value=lambda: None),
+        ),
         patch("custom_components.leddmx.device.LedDmxDevice.send", send),
         patch("custom_components.leddmx.device.LedDmxDevice.disconnect", AsyncMock()),
     )
@@ -90,8 +95,9 @@ async def test_entities_send_expected_frames(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(domain=DOMAIN, title=NAME, unique_id=ADDR, data={CONF_ADDRESS: ADDR})
     entry.add_to_hass(hass)
     send = AsyncMock()
-    a, b, c, d, e = _patches(send)
-    with a, b, c, d, e:
+    with ExitStack() as stack:
+        for patcher in _patches(send):
+            stack.enter_context(patcher)
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
@@ -163,8 +169,9 @@ async def test_options_gamma(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(domain=DOMAIN, title=NAME, unique_id=ADDR, data={CONF_ADDRESS: ADDR})
     entry.add_to_hass(hass)
     send = AsyncMock()
-    a, b, c, d, e = _patches(send)
-    with a, b, c, d, e:
+    with ExitStack() as stack:
+        for patcher in _patches(send):
+            stack.enter_context(patcher)
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         result = await hass.config_entries.options.async_init(entry.entry_id)
@@ -189,3 +196,33 @@ async def test_not_ready_when_unseen(hass: HomeAssistant) -> None:
     ):
         await hass.config_entries.async_setup(entry.entry_id)
     assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+
+
+async def test_rssi_unavailable_when_controller_stops_advertising(hass: HomeAssistant) -> None:
+    """A silent controller must not leave a stale RSSI looking like a live reading.
+
+    Also pins the asymmetry: the light is driven over a GATT connection, not over
+    advertisements, so it must stay available when the RSSI sensor goes away.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, title=NAME, unique_id=ADDR, data={CONF_ADDRESS: ADDR})
+    entry.add_to_hass(hass)
+    track = MagicMock(return_value=lambda: None)
+    with ExitStack() as stack:
+        for patcher in _patches(AsyncMock(), track_unavailable=track):
+            stack.enter_context(patcher)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        rssi = "sensor.leddmx_000079_signal_strength"
+        assert hass.states.get(rssi).state == "-50"
+
+        # it must subscribe for the device going away, over any scanner
+        assert track.called
+        assert track.call_args.kwargs["connectable"] is False
+        on_unavailable = track.call_args.args[1]
+
+        # ...and stop presenting the last reading once it does
+        on_unavailable(_info())
+        await hass.async_block_till_done()
+        assert hass.states.get(rssi).state == "unavailable"
+        assert hass.states.get("light.leddmx_000079").state != "unavailable"

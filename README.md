@@ -16,7 +16,7 @@ written to over GATT, and it doesn't react to advertisements.
 |---|---|
 | `light.leddmx_xxxxxx` | on/off, RGB color, brightness, 210 built-in effects + "Auto cycle" (`off` effect = back to static color) |
 | `number.leddmx_xxxxxx_effect_speed` | animation speed 1–100 |
-| `sensor.leddmx_xxxxxx_signal_strength` | RSSI of the controller's advertisements (dBm), with the adapter/proxy that heard it as `source`; updated every ≤30 s (diagnostic) |
+| `sensor.leddmx_xxxxxx_signal_strength` | RSSI of the controller's advertisements (dBm), with the adapter/proxy that heard it as `source`; updated every ≤30 s, and **`unavailable`** while nothing is hearing the controller (diagnostic) |
 
 The light and speed entities are **assumed state**: the controller never reports its
 state, so HA shows what it last sent, and changes made with the IR/RF remote or the
@@ -42,6 +42,23 @@ A command opens a GATT connection, which stays open while more commands follow (
 drags are instant), then closes after **60 s idle** so the phone app can still connect.
 You can change the timeout under the integration's *Configure* menu (`0` = stay connected
 permanently; this uses one proxy connection slot).
+
+### Diagnosing “it won’t respond”
+
+Check the controller has **power** first. Home Assistant cannot tell an unpowered
+controller from one out of range — both surface as
+`No backend with an available connection slot … never seen by any scanner`, and the
+error unhelpfully suggests adding Bluetooth proxies.
+
+Do **not** read `sensor.…_signal_strength` as a health check. It is fed only by
+*advertisements*, while commands go over a *GATT connection*; the two are independent,
+so the chain can be driven perfectly while that sensor has been stale for hours. Expect
+it to go stale after every command anyway — the connection is held open for the idle
+timeout and the controller stops advertising while connected.
+
+The real check is `light.leddmx_xxxxxx`’s own `last_reported`: HA state is written only
+*after* a frame is delivered, so a fresh timestamp means the write landed. The state
+value itself is assumed, so `on` alone proves nothing about the chain.
 
 *Configure* also has **color gamma** (default `1.0` = off). WS2812 LEDs are linear, so mixed
 colors can look more washed out or yellowish than the HA color picker suggests. `2.2`–`2.8`

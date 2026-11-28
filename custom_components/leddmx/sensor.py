@@ -29,6 +29,20 @@ async def async_setup_entry(
 
 
 class LedDmxRssi(LedDmxEntity, SensorEntity):
+    """Last known RSSI.
+
+    This entity is advertisement-driven, which makes it the ONLY one here that
+    should follow Bluetooth availability. Writing to the controller goes over a
+    GATT connection instead, and that keeps working while advertisements are
+    missing (the device stops advertising while connected, and a proxy can hold
+    a usable route to it either way). So a stale RSSI says nothing about whether
+    the light is controllable - never gate the light on it.
+
+    Without the unavailable tracking below, this sensor froze at its last
+    reading forever once the controller lost power, which reads as a plausible
+    but wrong "weak signal" diagnosis.
+    """
+
     _attr_translation_key = "rssi"
     _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -46,6 +60,9 @@ class LedDmxRssi(LedDmxEntity, SensorEntity):
         await super().async_added_to_hass()
         if info := bluetooth.async_last_service_info(self.hass, self._address, connectable=False):
             self._apply(info)
+        else:
+            # Nothing has heard it yet: unavailable is honest, "unknown" is not.
+            self._attr_available = False
         self.async_on_remove(
             bluetooth.async_register_callback(
                 self.hass,
@@ -54,11 +71,24 @@ class LedDmxRssi(LedDmxEntity, SensorEntity):
                 bluetooth.BluetoothScanningMode.PASSIVE,
             )
         )
+        # connectable=False so this follows "heard by anything at all", matching
+        # the advertisements the value itself comes from.
+        self.async_on_remove(
+            bluetooth.async_track_unavailable(
+                self.hass, self._on_unavailable, self._address, connectable=False
+            )
+        )
 
     def _apply(self, info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        self._attr_available = True
         self._attr_native_value = info.rssi
         self._attr_extra_state_attributes = {"source": info.source}
         self._last_write = time.monotonic()
+
+    @callback
+    def _on_unavailable(self, info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        self._attr_available = False
+        self.async_write_ha_state()
 
     @callback
     def _on_advertisement(
@@ -69,6 +99,7 @@ class LedDmxRssi(LedDmxEntity, SensorEntity):
         first = self._attr_native_value is None
         due = time.monotonic() - self._last_write >= MIN_UPDATE_INTERVAL
         moved = (self._attr_extra_state_attributes or {}).get("source") != info.source
-        if first or due or moved:
+        # Coming back from unavailable must not wait out MIN_UPDATE_INTERVAL.
+        if first or due or moved or not self._attr_available:
             self._apply(info)
             self.async_write_ha_state()
